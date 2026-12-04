@@ -109,8 +109,8 @@ function App() {
   });
   const stopBot = () => runAction('stop', () => api('/api/stop', { method: 'POST' }).then((state) => { setBot(state); return state; }), 'Bot đã dừng.');
   const disconnectZalo = () => {
-    if (!window.confirm('Ngắt kết nối và xóa phiên Zalo đã lưu? Lần chạy tiếp theo bạn sẽ đăng nhập tài khoản Zalo khác bằng QR.')) return;
-    runAction('disconnect', () => api('/api/disconnect', { method: 'POST' }).then((state) => { setBot(state); return state; }), 'Đã ngắt kết nối Zalo.');
+    if (!window.confirm('Ngắt kết nối và xóa phiên Zalo đã lưu? Bot sẽ tạo mã QR mới để bạn đăng nhập tài khoản khác.')) return;
+    runAction('disconnect', () => api('/api/disconnect', { method: 'POST' }).then((state) => { setBot(state); return state; }), 'Đã ngắt kết nối. Đang tạo mã QR mới.');
   };
   const selectGroups = (groupIds) => {
     runAction('group', async () => {
@@ -183,7 +183,7 @@ function App() {
           {page === 'bot' && <section className="bot-card bot-page-card">
             <div className="bot-card-main">
               <div className={`bot-orb ${isRunning ? 'orb-running' : isBusy ? 'orb-busy' : bot.status === 'error' ? 'orb-error' : ''}`}><Activity size={19}/><span/></div>
-              <div className="bot-text"><div className="bot-title-line"><h2>Kết nối Zalo</h2><span className={`status-pill ${isRunning ? 'status-green' : isBusy ? 'status-amber' : bot.status === 'error' ? 'status-red' : 'status-gray'}`}><i/>{stateLabel}</span></div><p>{isRunning ? 'Bot đang theo dõi tin nhắn trong nhóm đã chọn.' : bot.status === 'error' ? bot.error || 'Kết nối bị gián đoạn. Hãy thử chạy lại.' : 'Khởi động bot để bắt đầu nhận đơn tự động.'}</p></div>
+              <div className="bot-text"><div className="bot-title-line"><h2>Kết nối Zalo</h2>{bot.account && <span className="zalo-account-name" title="Tài khoản Zalo đang kết nối">{bot.account}</span>}<span className={`status-pill ${isRunning ? 'status-green' : isBusy ? 'status-amber' : bot.status === 'error' ? 'status-red' : 'status-gray'}`}><i/>{stateLabel}</span></div><p>{isRunning ? 'Bot đang theo dõi tin nhắn trong nhóm đã chọn.' : bot.status === 'error' ? bot.error || 'Kết nối bị gián đoạn. Hãy thử chạy lại.' : 'Khởi động bot để bắt đầu nhận đơn tự động.'}</p></div>
               <div className="bot-controls">{isRunning ? <button className="btn btn-stop" onClick={stopBot} disabled={busy === 'stop' || busy === 'disconnect'}>{busy === 'stop' ? <LoaderCircle size={15} className="spin"/> : <span className="stop-square"/>} Dừng bot</button> : <button className="btn btn-dark" onClick={startBot} disabled={busy === 'start' || busy === 'disconnect' || isBusy}>{busy === 'start' || isBusy ? <LoaderCircle size={15} className="spin"/> : <ArrowUpRight size={16}/>} Chạy bot</button>}<button className="btn btn-disconnect" onClick={disconnectZalo} disabled={busy === 'disconnect' || busy === 'stop'}>{busy === 'disconnect' ? <LoaderCircle size={15} className="spin"/> : <LogOut size={15}/>} Ngắt kết nối Zalo</button></div>
             </div>
             {(bot.status === 'qr' || (bot.status === 'connecting' && bot.qr)) && <div className="qr-box"><div><div className="qr-overline">XÁC THỰC TÀI KHOẢN</div><h3>Quét mã QR bằng Zalo</h3><p>Mở Zalo trên điện thoại, chọn Quét mã QR. Mã sẽ tự cập nhật khi hết hạn.</p><span className="qr-note"><ShieldCheck size={14}/>{bot.lastEvent || 'Giữ trang này mở trong khi đăng nhập.'}</span></div><div className="qr-image-frame">{bot.qr ? <img src={bot.qr} alt="Mã QR đăng nhập Zalo"/> : <LoaderCircle className="spin"/>}</div></div>}
