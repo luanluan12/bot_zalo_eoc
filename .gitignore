@@ -1,0 +1,6 @@
+node_modules/
+.env
+exports/
+data/orders.json
+data/zalo-session.json
+data/zalo-session.json.tmp

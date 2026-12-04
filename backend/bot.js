@@ -1,0 +1,363 @@
+import fs from "node:fs/promises";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { createHash } from "node:crypto";
+import { Zalo, ThreadType, Reactions, LoginQRCallbackEventType } from "zca-js";
+import "./config.js";
+import { exportOrders } from "./export.js";
+import { cancelOrdersFromReply, loadStore, parseOrderLines, saveStore, saveUnrecordedMessage, summarize, today, updateOrderFromReply, upsertOrder } from "./orders.js";
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const sessionPath = path.join(root, "data", "zalo-session.json");
+const settingsPath = path.join(root, "data", "settings.json");
+let api;
+let abortLoginQR;
+let targetGroupId = "";
+let state = { status: "stopped", qr: null, account: null, groupId: targetGroupId, groups: [], error: null, lastEvent: null };
+let stopRequested = false;
+let startPromise;
+const listeners = new Set();
+
+function update(patch) {
+  state = { ...state, ...patch };
+  for (const response of listeners) response.write(`data: ${JSON.stringify(state)}\n\n`);
+}
+
+export function getBotState() {
+  return { ...state };
+}
+
+try {
+  const settings = JSON.parse(await fs.readFile(settingsPath, "utf8"));
+  if (settings.groupId) targetGroupId = String(settings.groupId);
+  state.groupId = targetGroupId;
+} catch (error) { if (error.code !== "ENOENT") console.warn("Không đọc được cấu hình nhóm:", error.message); }
+
+export function subscribe(response) {
+  listeners.add(response);
+  response.write(`data: ${JSON.stringify(state)}\n\n`);
+  response.on("close", () => listeners.delete(response));
+}
+
+async function login() {
+  const zalo = new Zalo();
+  try {
+    const saved = JSON.parse(await fs.readFile(sessionPath, "utf8"));
+    if (saved.imei && saved.cookie && saved.userAgent) {
+      update({ status: "connecting", qr: null, error: null, lastEvent: "Đang khôi phục phiên Zalo đã lưu…" });
+      try {
+        const resumed = await zalo.login(saved);
+        await persistSession(resumed, saved);
+        return { api: resumed, account: null };
+      } catch (error) {
+        console.warn("Phiên Zalo đã lưu không còn hiệu lực, cần quét QR lại:", error.message);
+      }
+    }
+  } catch (error) {
+    if (error.code !== "ENOENT") console.warn("Không đọc được phiên Zalo đã lưu:", error.message);
+  }
+
+  let account = null;
+  const loggedIn = await zalo.loginQR({}, event => {
+    if (event.actions?.abort) abortLoginQR = event.actions.abort;
+    if (event.type === LoginQRCallbackEventType.QRCodeGenerated) update({ status: "qr", qr: `data:image/png;base64,${event.data.image}`, error: null, lastEvent: "Dùng ứng dụng Zalo để quét QR. Trang này tự cập nhật khi đăng nhập xong." });
+    if (event.type === LoginQRCallbackEventType.QRCodeExpired) {
+      update({ status: "qr", qr: null, lastEvent: "Mã QR đã hết hạn; đang tạo mã mới…" });
+      event.actions.retry();
+    }
+    if (event.type === LoginQRCallbackEventType.QRCodeScanned) update({ status: "qr", lastEvent: `Đã quét QR bằng tài khoản ${event.data.display_name}; chờ xác nhận đăng nhập…` });
+    if (event.type === LoginQRCallbackEventType.QRCodeDeclined) update({ status: "qr", lastEvent: "Đăng nhập bị từ chối trên điện thoại; quét lại mã QR." });
+    if (event.type === LoginQRCallbackEventType.GotLoginInfo) {
+      account = event.data;
+      void persistSessionData({ ...event.data, language: "vi" }).catch(error => console.warn("Không lưu được phiên Zalo:", error.message));
+      update({ status: "connecting", qr: null, lastEvent: "Đăng nhập thành công; đang kết nối bot…" });
+    }
+  });
+  abortLoginQR = null;
+  await persistSession(loggedIn, account);
+  return { api: loggedIn, account };
+}
+
+async function persistSessionData(session) {
+  await fs.mkdir(path.dirname(sessionPath), { recursive: true });
+  const temporary = `${sessionPath}.tmp`;
+  await fs.writeFile(temporary, `${JSON.stringify(session, null, 2)}\n`, { mode: 0o600 });
+  await fs.rename(temporary, sessionPath);
+}
+
+async function persistSession(client, previous) {
+  const context = client.getContext();
+  const save = async () => {
+    try {
+      const cookies = await context.cookie.serialize();
+      await persistSessionData({ cookie: cookies.cookies, imei: context.imei, userAgent: context.userAgent || previous?.userAgent, language: context.language || "vi" });
+    } catch (error) { console.warn("Không cập nhật được phiên Zalo:", error.message); }
+  };
+  await save();
+  if (!client.__sessionSaveTimer) client.__sessionSaveTimer = setInterval(save, 60000);
+}
+
+function registerListener(client) {
+  const storePromise = loadStore();
+  const getSenderName = message => {
+    const value = message.data?.dName || message.data?.senderName || message.data?.fromName || "";
+    return typeof value === "string" && value.trim() ? value.trim() : `Thành viên ${message.data?.uidFrom || "không rõ"}`;
+  };
+  const send = (msg, groupId, quote) => client.sendMessage({ msg, ...(quote ? { quote } : {}) }, groupId, ThreadType.Group).catch(error => console.error("Không gửi được phản hồi Zalo:", error.message));
+  const reactToMessage = (reaction, message, groupId) => client.addReaction(reaction, {
+    data: { msgId: message.data.msgId, cliMsgId: message.data.cliMsgId },
+    threadId: groupId,
+    type: ThreadType.Group,
+  });
+  const logUnrecordedMessage = async (message, reason, rejectedLines = []) => {
+    const data = message.data || {};
+    const content = typeof data.content === "string" ? data.content : "";
+    const senderId = String(data.uidFrom || data.userId || "");
+    const id = String(data.msgId || data.cliMsgId || data.messageId || "");
+    const fallbackId = createHash("sha256").update(`${senderId}|${data.ts || ""}|${content}`).digest("hex");
+    await saveUnrecordedMessage({
+      messageId: id || `unknown:${fallbackId}`,
+      date: today(),
+      time: new Date().toLocaleTimeString("vi-VN", { timeZone: "Asia/Bangkok", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false }),
+      senderId,
+      senderName: getSenderName(message),
+      groupId: String(message.threadId || ""),
+      message: content,
+      reason,
+      rejectedLines,
+    });
+  };
+
+  client.listener.on("message", async message => {
+    try {
+      if (message.type !== ThreadType.Group || typeof message.data?.content !== "string") return;
+      const text = message.data.content.trim();
+      const groupId = String(message.threadId);
+      if (!targetGroupId && text === "!setnhom") {
+        targetGroupId = groupId;
+        await fs.mkdir(path.dirname(settingsPath), { recursive: true });
+        await fs.writeFile(settingsPath, `${JSON.stringify({ groupId }, null, 2)}\n`, "utf8");
+        update({ groupId, lastEvent: `Đã chọn nhóm ${groupId}; lựa chọn đã được lưu trên máy này.` });
+        await send(`Đã chọn nhóm nhận đơn. ID nhóm: ${targetGroupId}`, groupId);
+        return;
+      }
+      if (!targetGroupId || groupId !== targetGroupId || message.isSelf) return;
+      if (text === "!donhang") {
+        const rows = summarize(await storePromise);
+        await send(rows.length ? `Tổng hợp hôm nay:\n${rows.map(row => `• ${row.item}: ${row.quantity}`).join("\n")}` : "Hôm nay chưa có đơn hợp lệ.", groupId);
+        return;
+      }
+      if (text === "!chotdon") {
+        const result = await exportOrders();
+        await send(`Đã kết sổ ${result.count} dòng đơn, ${result.rejectedCount} tin chưa được thả tim. Excel: ${result.filename}\n${result.totals.map(row => `• ${row.item}: ${row.quantity}`).join("\n") || "Chưa có món nào."}`, groupId);
+        update({ lastEvent: `Đã xuất ${result.filename}` });
+        return;
+      }
+      const normalizedCommand = text.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLocaleLowerCase("vi");
+      if (normalizedCommand === "huy") {
+        if (!message.data?.quote) {
+          await send("Để hủy đơn, bạn hãy reply vào tin nhắn đặt món cần hủy rồi gửi: huy", groupId, message.data);
+          return;
+        }
+        const cancelMessageId = `${message.data?.msgId || message.data?.cliMsgId || Date.now()}:cancel`;
+        const orderQuote = {
+          content: message.data.quote.msg,
+          msgType: "chat.text",
+          propertyExt: undefined,
+          uidFrom: String(message.data.quote.ownerId || ""),
+          msgId: String(message.data.quote.globalMsgId || ""),
+          cliMsgId: String(message.data.quote.cliMsgId || ""),
+          ts: String(message.data.quote.ts || ""),
+          ttl: Number(message.data.quote.ttl || 0),
+        };
+        const store = await storePromise;
+        if (store.seen.includes(cancelMessageId)) {
+          await send("Tin hủy này đã được xử lý trước đó.", groupId, orderQuote);
+          return;
+        }
+        const cancelled = await cancelOrdersFromReply(store, {
+          replyGlobalMsgId: message.data.quote.globalMsgId,
+          replyCliMsgId: message.data.quote.cliMsgId,
+          senderId: String(message.data?.uidFrom || message.data?.userId || ""),
+          cancelMessageId,
+        });
+        if (!cancelled.length) {
+          await send("Mình không tìm thấy đơn của bạn trong tin nhắn được reply. Đơn có thể đã được hủy hoặc tin đó không thuộc tài khoản của bạn.", groupId, orderQuote);
+          return;
+        }
+        const cancelledCount = cancelled.length;
+        update({ lastEvent: `Đã hủy ${cancelledCount} dòng đơn khỏi MongoDB.` });
+        await send("Đã hủy đơn này", groupId, orderQuote);
+        return;
+      }
+      const messageId = String(message.data?.msgId || message.data?.cliMsgId || message.data?.messageId || "");
+      const senderId = String(message.data?.uidFrom || message.data?.userId || "");
+      if (!messageId || !senderId) {
+        await logUnrecordedMessage(message, "Tin nhắn thiếu mã tin hoặc thông tin người gửi.", [{ line: 1, text, reason: "Không đủ thông tin để đối chiếu tin nhắn." }]);
+        await send("Mình chưa thể xác nhận đơn này do thiếu thông tin tin nhắn. Bạn vui lòng gửi lại theo mẫu: Khoa - Phòng - Tên - Món - SL. Xin cảm ơn!", groupId, message.data);
+        return;
+      }
+      const store = await storePromise;
+      const entries = parseOrderLines(text);
+      if (!entries.length) {
+        await logUnrecordedMessage(message, "Tin nhắn trống hoặc không có dòng đặt món.", [{ line: 1, text, reason: "Không có nội dung đặt món." }]);
+        try { await reactToMessage(Reactions.CRY, message, groupId); }
+        catch (error) { console.warn("Không thả được reaction khóc cho tin sai mẫu:", error.message); }
+        return;
+      }
+      let recorded = 0;
+      const rejected = [];
+      const originalMessageId = String(message.data?.msgId || "");
+      const originalCliMsgId = String(message.data?.cliMsgId || "");
+      const quoted = message.data?.quote;
+      for (const [entryIndex, entry] of entries.entries()) {
+        if (!entry.order) { rejected.push({ line: entry.line, text: entry.text, status: "invalid" }); continue; }
+        const lineMessageId = `${messageId}:${entry.line}`;
+        const order = { ...entry.order, senderName: entry.order.senderName || getSenderName(message) };
+        if (quoted) {
+          const result = updateOrderFromReply(store, {
+            replyGlobalMsgId: quoted.globalMsgId,
+            replyCliMsgId: quoted.cliMsgId,
+            replyMessageId: lineMessageId,
+            currentGlobalMsgId: originalMessageId,
+            currentCliMsgId: originalCliMsgId,
+            senderId,
+            order,
+            date: today(),
+            replyLineIndex: entryIndex,
+            replyLineCount: entries.length,
+            allReplyLinesValid: entries.every(value => value.order),
+          });
+          if (result.status !== "updated") { rejected.push({ line: entry.line, status: result.status }); continue; }
+          recorded++;
+          update({ lastEvent: `Đã sửa đơn ${order.item} × ${order.quantity} của ${order.senderName}` });
+          continue;
+        }
+        const addStatus = upsertOrder(store, { messageId: lineMessageId, sourceMessageId: originalMessageId, sourceCliMsgId: originalCliMsgId, senderId, ...order, date: today() });
+        if (addStatus !== true) {
+          rejected.push({ line: entry.line, status: addStatus });
+          continue;
+        }
+        recorded++;
+        await saveStore(store);
+        update({ lastEvent: `Nhận đơn ${order.item} × ${order.quantity} từ ${order.senderName}` });
+      }
+      if (quoted && recorded > 0) await saveStore(store);
+      if (recorded > 0 && rejected.length === 0) {
+        try {
+          await reactToMessage(Reactions.HEART, message, groupId);
+        } catch (error) {
+          console.warn("Đã ghi nhận đơn nhưng không thả tim được:", error.message);
+          await logUnrecordedMessage(message, `Đơn đã ghi nhận nhưng Zalo không thả tim được: ${error.message}`);
+        }
+      }
+      if (rejected.length) {
+        const notices = rejected.map(({ line, status }) => {
+          const prefix = `Dòng ${line}:`;
+          if (status === "invalid") return `${prefix} chưa đúng mẫu Khoa - Phòng - Tên - Món - SL.`;
+          if (status === "duplicate-message") return `${prefix} tin nhắn này đã được xử lý trước đó.`;
+          if (status === "existing-order") return `${prefix} món này đã có một dòng đơn khác hôm nay nên chưa thể đổi để tránh trùng.`;
+          if (status === "ambiguous") return `${prefix} tin gốc có nhiều dòng đơn. Nếu đổi món, hãy reply gửi lại đủ các dòng theo đúng thứ tự ban đầu; nếu sửa riêng một món, giữ nguyên tên món cũ.`;
+          if (status === "not-found") return `${prefix} không tìm thấy đơn trong tin gốc được reply. Hãy reply đúng tin đặt món đã được tim.`;
+          return `${prefix} chưa cập nhật được.`;
+        });
+        const reasonFor = status => ({
+          invalid: "Sai mẫu Khoa - Phòng - Tên - Món - SL.",
+          "duplicate-message": "Tin nhắn đã được xử lý trước đó.",
+          "existing-order": "Món đã có một dòng đơn khác hôm nay.",
+          ambiguous: "Có nhiều dòng trong tin gốc nên chưa xác định được dòng cần sửa.",
+          "not-found": "Không tìm thấy đơn tương ứng trong tin gốc được reply.",
+        }[status] || "Chưa cập nhật được.");
+        await logUnrecordedMessage(message, "Có dòng chưa được ghi nhận; tin nhắn không được thả tim.", rejected.map(({ line, text: rejectedText, status }) => ({ line, text: rejectedText || entries.find(entry => entry.line === line)?.text || "", status, reason: reasonFor(status) })));
+        if (rejected.some(({ status }) => status === "invalid")) {
+          try { await reactToMessage(Reactions.CRY, message, groupId); }
+          catch (error) { console.warn("Không thả được reaction khóc cho tin sai mẫu:", error.message); }
+          return;
+        }
+        await send(`${notices.join("\n")} Ví dụ: Khoa Nội - P.203 - Nguyễn Văn An - Cơm gà - 2. Bạn vui lòng kiểm tra nhé!`, groupId, message.data);
+      }
+    } catch (error) {
+      console.error("Lỗi khi xử lý tin nhắn:", error);
+      const groupId = String(message.threadId || "");
+      if (groupId && groupId === targetGroupId && !message.isSelf) {
+        await send("Xin lỗi, hiện mình chưa ghi nhận được đơn do gặp lỗi xử lý. Bạn vui lòng thử gửi lại sau ít phút nhé.", groupId, message.data);
+      }
+    }
+  });
+  client.listener.onError(error => {
+    console.error("Lỗi listener Zalo:", error);
+    update({ status: "error", error: error?.message || String(error), lastEvent: "Listener Zalo gặp lỗi. Hãy thử dừng rồi chạy lại bot." });
+  });
+  client.listener.start();
+}
+
+export async function startBot() {
+  if (state.status === "running") return getBotState();
+  if (startPromise) return startPromise;
+  stopRequested = false;
+  startPromise = (async () => {
+    update({ status: "connecting", error: null, qr: null, lastEvent: "Đang khởi động bot…" });
+    try {
+      const result = await login();
+      api = result.api;
+      if (stopRequested) {
+        update({ status: "stopped", qr: null, lastEvent: "Bot đã dừng." });
+        return getBotState();
+      }
+      registerListener(api);
+      await persistSession(api, result.account);
+      await refreshGroups();
+      update({ status: "running", qr: null, account: result.account?.userAgent ? "Zalo đã đăng nhập" : state.account, groupId: targetGroupId, error: null, lastEvent: "Bot đang chạy và lắng nghe nhóm Zalo." });
+      return getBotState();
+    } catch (error) {
+      console.error("Không thể khởi động bot:", error);
+      update({ status: stopRequested ? "stopped" : "error", qr: null, error: error?.message || String(error), lastEvent: "Không thể đăng nhập hoặc khởi động bot." });
+      throw error;
+    } finally { startPromise = null; }
+  })();
+  return startPromise;
+}
+
+export async function stopBot() {
+  stopRequested = true;
+  try { api?.listener?.stop(); } catch (error) { console.warn("Lỗi khi dừng listener:", error.message); }
+  try { abortLoginQR?.(); } catch {}
+  api = null;
+  abortLoginQR = null;
+  update({ status: "stopped", qr: null, error: null, lastEvent: "Đã dừng bot. Phiên Zalo đã lưu để lần sau khôi phục." });
+  return getBotState();
+}
+
+export async function exportFromWeb(date) {
+  return exportOrders(date || today());
+}
+
+export async function getOrders() {
+  const store = await loadStore();
+  const date = today();
+  return { date, orders: store.orders.filter(order => order.date === date), totals: summarize(store, date) };
+}
+
+export async function refreshGroups() {
+  if (!api) return state.groups;
+  const groupIds = Object.keys((await api.getAllGroups()).gridVerMap || {});
+  const groups = [];
+  for (let index = 0; index < groupIds.length; index += 50) {
+    const batch = groupIds.slice(index, index + 50);
+    const result = await api.getGroupInfo(batch);
+    for (const [id, info] of Object.entries(result.gridInfoMap || {})) groups.push({ id, name: info.name || `Nhóm ${id}`, memberCount: info.totalMember || 0 });
+  }
+  groups.sort((a, b) => a.name.localeCompare(b.name, "vi"));
+  update({ groups, groupId: targetGroupId });
+  return groups;
+}
+
+export async function selectGroup(groupId) {
+  const selected = state.groups.find(group => group.id === String(groupId));
+  if (!selected) throw new Error("Không tìm thấy nhóm trong danh sách. Hãy chạy bot và tải lại danh sách nhóm.");
+  targetGroupId = selected.id;
+  await fs.mkdir(path.dirname(settingsPath), { recursive: true });
+  await fs.writeFile(settingsPath, `${JSON.stringify({ groupId: targetGroupId }, null, 2)}\n`, "utf8");
+  update({ groupId: targetGroupId, lastEvent: `Đã chọn nhóm: ${selected.name}` });
+  return selected;
+}
