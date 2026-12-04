@@ -48,7 +48,7 @@ export function subscribe(response) {
 }
 
 async function login() {
-  const zalo = new Zalo();
+  const zalo = new Zalo({ selfListen: true });
   try {
     const saved = JSON.parse(await fs.readFile(sessionPath, "utf8"));
     if (saved.imei && saved.cookie && saved.userAgent) {
@@ -167,7 +167,13 @@ function registerListener(client) {
         await send(`Đã chọn nhóm nhận đơn. ID nhóm: ${groupId}`, groupId);
         return;
       }
-      if (!targetGroupIds.has(groupId) || message.isSelf) return;
+      if (!targetGroupIds.has(groupId)) return;
+      if (message.isSelf) {
+        const selfOrderLines = parseOrderLines(text);
+        const normalizedCommand = text.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLocaleLowerCase("vi");
+        const selfCancel = normalizedCommand === "huy" && Boolean(message.data?.quote);
+        if (!selfCancel && (!selfOrderLines.length || selfOrderLines.some(entry => !entry.order))) return;
+      }
       if (text === "!donhang") {
         const rows = summarize(await storePromise);
         await send(rows.length ? `Tổng hợp hôm nay:\n${rows.map(row => `• ${row.groupName} — ${row.item}: ${row.quantity}`).join("\n")}` : "Hôm nay chưa có đơn hợp lệ.", groupId);
