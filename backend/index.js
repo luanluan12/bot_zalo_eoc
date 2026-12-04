@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { createHmac, timingSafeEqual } from "node:crypto";
 import "./config.js";
 import { closeDatabase, connectDatabase } from "./database.js";
-import { getBotState, subscribe, startBot, stopBot, exportFromWeb, getOrders, refreshGroups, selectGroup } from "./bot.js";
+import { getBotState, subscribe, startBot, stopBot, disconnectZalo, exportFromWeb, getOrders, refreshGroups, selectGroups } from "./bot.js";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const port = Number(process.env.PORT || 3000);
@@ -86,8 +86,8 @@ const server = http.createServer(async (request, response) => {
     if (url.pathname === "/api/group" && request.method === "POST") {
       let body = "";
       for await (const chunk of request) body += chunk;
-      const selected = await selectGroup(JSON.parse(body).groupId);
-      response.writeHead(200, { "content-type": "application/json" }); response.end(JSON.stringify({ group: selected })); return;
+      const selected = await selectGroups(JSON.parse(body).groupIds);
+      response.writeHead(200, { "content-type": "application/json" }); response.end(JSON.stringify(selected)); return;
     }
     if (url.pathname === "/api/start" && request.method === "POST") {
       const startup = startBot();
@@ -97,6 +97,9 @@ const server = http.createServer(async (request, response) => {
     }
     if (url.pathname === "/api/stop" && request.method === "POST") {
       response.writeHead(200, { "content-type": "application/json" }); response.end(JSON.stringify(await stopBot())); return;
+    }
+    if (url.pathname === "/api/disconnect" && request.method === "POST") {
+      response.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" }); response.end(JSON.stringify(await disconnectZalo())); return;
     }
     if (url.pathname === "/api/export" && request.method === "POST") {
       const result = await exportFromWeb(url.searchParams.get("date"));

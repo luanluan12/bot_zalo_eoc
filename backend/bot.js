@@ -5,15 +5,15 @@ import { createHash } from "node:crypto";
 import { Zalo, ThreadType, Reactions, LoginQRCallbackEventType } from "zca-js";
 import "./config.js";
 import { exportOrders } from "./export.js";
-import { cancelOrdersFromReply, loadStore, parseOrderLines, saveStore, saveUnrecordedMessage, summarize, today, updateOrderFromReply, upsertOrder } from "./orders.js";
+import { cancelOrdersFromReply, loadStore, parseOrderLines, saveStore, saveUnrecordedMessage, summarize, summarizeGroups, today, updateOrderFromReply, upsertOrder } from "./orders.js";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const sessionPath = path.join(root, "data", "zalo-session.json");
 const settingsPath = path.join(root, "data", "settings.json");
 let api;
 let abortLoginQR;
-let targetGroupId = "";
-let state = { status: "stopped", qr: null, account: null, groupId: targetGroupId, groups: [], error: null, lastEvent: null };
+let targetGroupIds = new Set();
+let state = { status: "stopped", qr: null, account: null, groupIds: [], groups: [], error: null, lastEvent: null };
 let stopRequested = false;
 let startPromise;
 const listeners = new Set();
@@ -29,8 +29,9 @@ export function getBotState() {
 
 try {
   const settings = JSON.parse(await fs.readFile(settingsPath, "utf8"));
-  if (settings.groupId) targetGroupId = String(settings.groupId);
-  state.groupId = targetGroupId;
+  const savedGroupIds = Array.isArray(settings.groupIds) ? settings.groupIds : settings.groupId ? [settings.groupId] : [];
+  targetGroupIds = new Set(savedGroupIds.map(String));
+  state.groupIds = [...targetGroupIds];
 } catch (error) { if (error.code !== "ENOENT") console.warn("Không đọc được cấu hình nhóm:", error.message); }
 
 export function subscribe(response) {
@@ -122,6 +123,7 @@ function registerListener(client) {
       senderId,
       senderName: getSenderName(message),
       groupId: String(message.threadId || ""),
+      groupName: state.groups.find(group => group.id === String(message.threadId || ""))?.name || `Nhóm ${message.threadId || "không rõ"}`,
       message: content,
       reason,
       rejectedLines,
@@ -133,18 +135,18 @@ function registerListener(client) {
       if (message.type !== ThreadType.Group || typeof message.data?.content !== "string") return;
       const text = message.data.content.trim();
       const groupId = String(message.threadId);
-      if (!targetGroupId && text === "!setnhom") {
-        targetGroupId = groupId;
+      if (targetGroupIds.size === 0 && text === "!setnhom") {
+        targetGroupIds.add(groupId);
         await fs.mkdir(path.dirname(settingsPath), { recursive: true });
-        await fs.writeFile(settingsPath, `${JSON.stringify({ groupId }, null, 2)}\n`, "utf8");
-        update({ groupId, lastEvent: `Đã chọn nhóm ${groupId}; lựa chọn đã được lưu trên máy này.` });
-        await send(`Đã chọn nhóm nhận đơn. ID nhóm: ${targetGroupId}`, groupId);
+        await fs.writeFile(settingsPath, `${JSON.stringify({ groupIds: [...targetGroupIds] }, null, 2)}\n`, "utf8");
+        update({ groupIds: [...targetGroupIds], lastEvent: `Đã chọn nhóm ${groupId}; lựa chọn đã được lưu.` });
+        await send(`Đã chọn nhóm nhận đơn. ID nhóm: ${groupId}`, groupId);
         return;
       }
-      if (!targetGroupId || groupId !== targetGroupId || message.isSelf) return;
+      if (!targetGroupIds.has(groupId) || message.isSelf) return;
       if (text === "!donhang") {
         const rows = summarize(await storePromise);
-        await send(rows.length ? `Tổng hợp hôm nay:\n${rows.map(row => `• ${row.item}: ${row.quantity}`).join("\n")}` : "Hôm nay chưa có đơn hợp lệ.", groupId);
+        await send(rows.length ? `Tổng hợp hôm nay:\n${rows.map(row => `• ${row.groupName} — ${row.item}: ${row.quantity}`).join("\n")}` : "Hôm nay chưa có đơn hợp lệ.", groupId);
         return;
       }
       if (text === "!chotdon") {
@@ -233,7 +235,7 @@ function registerListener(client) {
           update({ lastEvent: `Đã sửa đơn ${order.item} × ${order.quantity} của ${order.senderName}` });
           continue;
         }
-        const addStatus = upsertOrder(store, { messageId: lineMessageId, sourceMessageId: originalMessageId, sourceCliMsgId: originalCliMsgId, senderId, ...order, date: today() });
+        const addStatus = upsertOrder(store, { messageId: lineMessageId, sourceMessageId: originalMessageId, sourceCliMsgId: originalCliMsgId, senderId, groupId, groupName: state.groups.find(group => group.id === groupId)?.name || `Nhóm ${groupId}`, ...order, date: today() });
         if (addStatus !== true) {
           rejected.push({ line: entry.line, status: addStatus });
           continue;
@@ -279,7 +281,7 @@ function registerListener(client) {
     } catch (error) {
       console.error("Lỗi khi xử lý tin nhắn:", error);
       const groupId = String(message.threadId || "");
-      if (groupId && groupId === targetGroupId && !message.isSelf) {
+      if (groupId && targetGroupIds.has(groupId) && !message.isSelf) {
         await send("Xin lỗi, hiện mình chưa ghi nhận được đơn do gặp lỗi xử lý. Bạn vui lòng thử gửi lại sau ít phút nhé.", groupId, message.data);
       }
     }
@@ -307,7 +309,7 @@ export async function startBot() {
       registerListener(api);
       await persistSession(api, result.account);
       await refreshGroups();
-      update({ status: "running", qr: null, account: result.account?.userAgent ? "Zalo đã đăng nhập" : state.account, groupId: targetGroupId, error: null, lastEvent: "Bot đang chạy và lắng nghe nhóm Zalo." });
+      update({ status: "running", qr: null, account: result.account?.userAgent ? "Zalo đã đăng nhập" : state.account, groupIds: [...targetGroupIds], error: null, lastEvent: "Bot đang chạy và lắng nghe các nhóm Zalo đã chọn." });
       return getBotState();
     } catch (error) {
       console.error("Không thể khởi động bot:", error);
@@ -328,6 +330,21 @@ export async function stopBot() {
   return getBotState();
 }
 
+export async function disconnectZalo() {
+  clearInterval(api?.__sessionSaveTimer);
+  const pendingStart = startPromise;
+  await stopBot();
+  if (pendingStart) await pendingStart.catch(() => {});
+  clearInterval(api?.__sessionSaveTimer);
+  api = null;
+  await Promise.all([
+    fs.rm(sessionPath, { force: true }),
+    fs.rm(`${sessionPath}.tmp`, { force: true }),
+  ]);
+  update({ status: "stopped", qr: null, account: null, groups: [], error: null, lastEvent: "Đã ngắt kết nối Zalo. Có thể chạy bot và đăng nhập tài khoản khác." });
+  return getBotState();
+}
+
 export async function exportFromWeb(date) {
   return exportOrders(date || today());
 }
@@ -335,7 +352,7 @@ export async function exportFromWeb(date) {
 export async function getOrders() {
   const store = await loadStore();
   const date = today();
-  return { date, orders: store.orders.filter(order => order.date === date), totals: summarize(store, date) };
+  return { date, orders: store.orders.filter(order => order.date === date), totals: summarize(store, date), groups: summarizeGroups(store, date) };
 }
 
 export async function refreshGroups() {
@@ -348,16 +365,19 @@ export async function refreshGroups() {
     for (const [id, info] of Object.entries(result.gridInfoMap || {})) groups.push({ id, name: info.name || `Nhóm ${id}`, memberCount: info.totalMember || 0 });
   }
   groups.sort((a, b) => a.name.localeCompare(b.name, "vi"));
-  update({ groups, groupId: targetGroupId });
+  update({ groups, groupIds: [...targetGroupIds] });
   return groups;
 }
 
-export async function selectGroup(groupId) {
-  const selected = state.groups.find(group => group.id === String(groupId));
-  if (!selected) throw new Error("Không tìm thấy nhóm trong danh sách. Hãy chạy bot và tải lại danh sách nhóm.");
-  targetGroupId = selected.id;
+export async function selectGroups(groupIds) {
+  if (!Array.isArray(groupIds)) throw new Error("Danh sách nhóm không hợp lệ.");
+  const uniqueIds = [...new Set(groupIds.map(String))];
+  const selected = uniqueIds.map(id => state.groups.find(group => group.id === id));
+  if (selected.some(group => !group)) throw new Error("Không tìm thấy một số nhóm trong danh sách. Hãy tải lại danh sách nhóm.");
+  targetGroupIds = new Set(uniqueIds);
   await fs.mkdir(path.dirname(settingsPath), { recursive: true });
-  await fs.writeFile(settingsPath, `${JSON.stringify({ groupId: targetGroupId }, null, 2)}\n`, "utf8");
-  update({ groupId: targetGroupId, lastEvent: `Đã chọn nhóm: ${selected.name}` });
-  return selected;
+  await fs.writeFile(settingsPath, `${JSON.stringify({ groupIds: uniqueIds }, null, 2)}\n`, "utf8");
+  const message = uniqueIds.length ? `Đã lưu ${uniqueIds.length} nhóm nhận đơn.` : "Đã bỏ chọn tất cả nhóm nhận đơn.";
+  update({ groupIds: uniqueIds, lastEvent: message });
+  return { groupIds: uniqueIds, groups: selected };
 }

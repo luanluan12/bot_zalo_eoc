@@ -17,22 +17,26 @@ export async function exportOrders(date = today()) {
   const detail = workbook.addWorksheet("Chi tiết");
   detail.columns = [
     { header: "Ngày", key: "date", width: 14 },
+    { header: "Nhóm Zalo", key: "groupName", width: 28 },
+    { header: "ID nhóm", key: "groupId", width: 22 },
     { header: "Khoa", key: "department", width: 24 },
     { header: "Phòng", key: "room", width: 16 },
     { header: "Người đặt", key: "senderName", width: 24 },
     { header: "Món", key: "item", width: 32 },
     { header: "Số lượng", key: "quantity", width: 14 },
   ];
-  for (const { date: day, department, room, senderName, item, quantity } of orders) detail.addRow({ date: day, department, room, senderName, item, quantity });
+  for (const { date: day, groupId, groupName, department, room, senderName, item, quantity } of orders) detail.addRow({ date: day, groupId: groupId || "", groupName: groupName || "Chưa xác định", department, room, senderName, item, quantity });
 
   const totals = workbook.addWorksheet("Tổng hợp");
-  totals.columns = [{ header: "Món", key: "item", width: 32 }, { header: "Tổng số lượng", key: "quantity", width: 20 }];
+  totals.columns = [{ header: "Nhóm Zalo", key: "groupName", width: 28 }, { header: "ID nhóm", key: "groupId", width: 22 }, { header: "Món", key: "item", width: 32 }, { header: "Tổng số lượng", key: "quantity", width: 20 }];
   for (const row of summarize(store, date)) totals.addRow(row);
 
   const notHearted = workbook.addWorksheet("Chưa được thả tim");
   notHearted.columns = [
     { header: "Ngày", key: "date", width: 14 },
     { header: "Giờ", key: "time", width: 12 },
+    { header: "Nhóm Zalo", key: "groupName", width: 28 },
+    { header: "ID nhóm", key: "groupId", width: 22 },
     { header: "Người gửi", key: "senderName", width: 24 },
     { header: "Nội dung tin nhắn", key: "message", width: 70 },
     { header: "Dòng lỗi", key: "line", width: 12 },
@@ -44,6 +48,8 @@ export async function exportOrders(date = today()) {
     for (const rejectedLine of lines) notHearted.addRow({
       date: message.date,
       time: message.time || "",
+      groupName: message.groupName || (message.groupId ? `Nhóm ${message.groupId}` : "Chưa xác định"),
+      groupId: message.groupId || "",
       senderName: message.senderName || "Không rõ",
       message: message.message || "",
       line: rejectedLine.line,

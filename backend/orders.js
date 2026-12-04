@@ -74,12 +74,13 @@ export function parseOrderLines(text) {
   return text.split(/\r?\n/).map((line, index) => ({ line: index + 1, text: line.trim(), order: parseOrder(line) })).filter(entry => entry.text);
 }
 
-export function upsertOrder(store, { messageId, sourceMessageId, sourceCliMsgId, senderId, department, room, senderName, item, quantity, date }) {
+export function upsertOrder(store, { messageId, sourceMessageId, sourceCliMsgId, senderId, groupId, groupName, department, room, senderName, item, quantity, date }) {
   if (!messageId || store.seen.includes(messageId)) return "duplicate-message";
-  const index = store.orders.findIndex(row => row.date === date && row.senderId === senderId && row.item.toLocaleLowerCase("vi") === item.toLocaleLowerCase("vi"));
+  const normalizedGroupId = String(groupId || "");
+  const index = store.orders.findIndex(row => row.date === date && String(row.groupId || "") === normalizedGroupId && row.senderId === senderId && row.item.toLocaleLowerCase("vi") === item.toLocaleLowerCase("vi"));
   if (index >= 0) return "existing-order";
   store.seen.push(messageId);
-  const row = { date, senderId, department, room, senderName, item, quantity, messageId, sourceMessageId, sourceCliMsgId };
+  const row = { date, senderId, groupId: String(groupId || ""), groupName: groupName || (groupId ? `Nhóm ${groupId}` : "Chưa xác định"), department, room, senderName, item, quantity, messageId, sourceMessageId, sourceCliMsgId };
   store.orders.push(row);
   return true;
 }
@@ -110,7 +111,7 @@ export function updateOrderFromReply(store, { replyGlobalMsgId, replyCliMsgId, r
   else if (itemMatches.length > 1 || sourceMatches.length > 1) return { status: "ambiguous" };
   else return { status: "not-found" };
 
-  const duplicateItem = store.orders.some(row => row !== target && row.date === date && row.senderId === senderId && row.item.toLocaleLowerCase("vi") === itemKey);
+  const duplicateItem = store.orders.some(row => row !== target && row.date === date && String(row.groupId || "") === String(target.groupId || "") && row.senderId === senderId && row.item.toLocaleLowerCase("vi") === itemKey);
   if (duplicateItem) return { status: "existing-order" };
 
   Object.assign(target, {
@@ -128,10 +129,28 @@ export function updateOrderFromReply(store, { replyGlobalMsgId, replyCliMsgId, r
 export function summarize(store, date = today()) {
   const totals = new Map();
   for (const row of store.orders.filter(order => order.date === date)) {
+    const groupId = String(row.groupId || "");
+    const groupName = row.groupName || (groupId ? `Nhóm ${groupId}` : "Chưa xác định");
     const key = row.item.toLocaleLowerCase("vi");
-    const existing = totals.get(key) ?? { item: row.item, quantity: 0 };
+    const groupedKey = `${groupId}|${key}`;
+    const existing = totals.get(groupedKey) ?? { groupId, groupName, item: row.item, quantity: 0 };
     existing.quantity += row.quantity;
-    totals.set(key, existing);
+    totals.set(groupedKey, existing);
   }
-  return [...totals.values()].sort((a, b) => a.item.localeCompare(b.item, "vi"));
+  return [...totals.values()].sort((a, b) => a.groupName.localeCompare(b.groupName, "vi") || a.item.localeCompare(b.item, "vi"));
+}
+
+export function summarizeGroups(store, date = today()) {
+  const groups = new Map();
+  for (const order of store.orders.filter(row => row.date === date)) {
+    const groupId = String(order.groupId || "");
+    const groupName = order.groupName || (groupId ? `Nhóm ${groupId}` : "Chưa xác định");
+    const current = groups.get(groupId) ?? { groupId, groupName, orderCount: 0, portionCount: 0, distinctItems: new Set() };
+    current.orderCount += 1;
+    current.portionCount += order.quantity;
+    current.distinctItems.add(order.item.toLocaleLowerCase("vi"));
+    groups.set(groupId, current);
+  }
+  return [...groups.values()].map(({ distinctItems, ...group }) => ({ ...group, distinctItemCount: distinctItems.size }))
+    .sort((a, b) => a.groupName.localeCompare(b.groupName, "vi"));
 }
