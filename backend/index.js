@@ -9,6 +9,7 @@ import { getBotState, subscribe, startBot, stopBot, exportFromWeb, getOrders, re
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const port = Number(process.env.PORT || 3000);
+const host = process.env.HOST || "0.0.0.0";
 const mime = { ".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".ico": "image/x-icon", ".png": "image/png", ".svg": "image/svg+xml", ".woff2": "font/woff2" };
 const uiRoot = path.join(root, "public");
 const cookieName = "eoc_admin_session";
@@ -122,5 +123,8 @@ const server = http.createServer(async (request, response) => {
 });
 
 await connectDatabase();
-server.listen(port, "127.0.0.1", () => console.log(`Trang quản lý bot: http://127.0.0.1:${port}`));
+server.listen(port, host, () => console.log(`Trang quản lý bot đang lắng nghe trên ${host}:${port}`));
+if (process.env.BOT_AUTO_START === "true") {
+  void startBot().catch(error => console.error("Lỗi tự khởi động bot:", error.message));
+}
 for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, async () => { await stopBot(); await closeDatabase(); server.close(() => process.exit(0)); });
