@@ -13,9 +13,12 @@ const settingsPath = path.join(root, "data", "settings.json");
 let api;
 let abortLoginQR;
 let targetGroupIds = new Set();
-let state = { status: "stopped", qr: null, account: null, groupIds: [], groups: [], error: null, lastEvent: null };
+let state = { status: "disconnected", qr: null, account: null, groupIds: [], groups: [], error: null, lastEvent: null };
 let stopRequested = false;
+let connectPromise;
 let startPromise;
+let listenerRegistered = false;
+let restoredSavedSession = false;
 const listeners = new Set();
 
 function update(patch) {
@@ -25,6 +28,10 @@ function update(patch) {
 
 export function getBotState() {
   return { ...state };
+}
+
+export function didRestoreSavedSession() {
+  return restoredSavedSession;
 }
 
 try {
@@ -50,7 +57,7 @@ async function login() {
         const resumed = await zalo.login(saved);
         const displayName = saved.displayName || await getAccountDisplayName(resumed);
         await persistSession(resumed, { ...saved, displayName });
-        return { api: resumed, account: { displayName } };
+        return { api: resumed, account: { displayName }, restored: true };
       } catch (error) {
         console.warn("Phiên Zalo đã lưu không còn hiệu lực, cần quét QR lại:", error.message);
       }
@@ -70,17 +77,17 @@ async function login() {
     }
     if (event.type === LoginQRCallbackEventType.QRCodeScanned) {
       displayName = event.data.display_name || "";
-      update({ status: "qr", account: displayName || null, lastEvent: `Đã quét QR bằng tài khoản ${displayName || "Zalo"}; chờ xác nhận đăng nhập…` });
+      update({ status: "qr", lastEvent: `Đã quét QR bằng tài khoản ${displayName || "Zalo"}; chờ xác nhận đăng nhập…` });
     }
     if (event.type === LoginQRCallbackEventType.QRCodeDeclined) update({ status: "qr", lastEvent: "Đăng nhập bị từ chối trên điện thoại; quét lại mã QR." });
     if (event.type === LoginQRCallbackEventType.GotLoginInfo) {
       account = event.data;
-      update({ status: "connecting", qr: null, lastEvent: "Đăng nhập thành công; đang kết nối bot…" });
+      update({ status: "connecting", qr: null, account: displayName || "Zalo đã đăng nhập", lastEvent: "Đăng nhập thành công; đang tải tài khoản…" });
     }
   });
   abortLoginQR = null;
   await persistSession(loggedIn, { ...account, displayName });
-  return { api: loggedIn, account: { displayName } };
+  return { api: loggedIn, account: { displayName }, restored: false };
 }
 
 async function getAccountDisplayName(client) {
@@ -310,27 +317,53 @@ function registerListener(client) {
   client.listener.start();
 }
 
-export async function startBot() {
-  if (state.status === "running") return getBotState();
-  if (startPromise) return startPromise;
+export async function connectZalo() {
+  if (api) return getBotState();
+  if (connectPromise) return connectPromise;
   stopRequested = false;
-  startPromise = (async () => {
-    update({ status: "connecting", error: null, qr: null, lastEvent: "Đang khởi động bot…" });
+  connectPromise = (async () => {
+    update({ status: "connecting", account: null, error: null, qr: null, lastEvent: "Đang kết nối tài khoản Zalo…" });
     try {
       const result = await login();
       api = result.api;
+      restoredSavedSession = result.restored;
       if (stopRequested) {
-        update({ status: "stopped", qr: null, lastEvent: "Bot đã dừng." });
+        clearInterval(api?.__sessionSaveTimer);
+        api = null;
+        update({ status: "disconnected", qr: null, account: null, lastEvent: "Đã hủy kết nối Zalo." });
         return getBotState();
       }
-      registerListener(api);
-      await persistSession(api, result.account);
+      update({ status: "connecting", account: result.account?.displayName || "Zalo đã đăng nhập", qr: null, lastEvent: "Đã đăng nhập; đang tải danh sách nhóm…" });
       await refreshGroups();
-      update({ status: "running", qr: null, account: result.account?.displayName || state.account || "Zalo đã đăng nhập", groupIds: [...targetGroupIds], error: null, lastEvent: "Bot đang chạy và lắng nghe các nhóm Zalo đã chọn." });
+      update({ status: "connected", qr: null, account: result.account?.displayName || state.account || "Zalo đã đăng nhập", groupIds: [...targetGroupIds], error: null, lastEvent: "Đã đăng nhập Zalo. Bấm Chạy bot để bắt đầu nhận đơn." });
       return getBotState();
     } catch (error) {
-      console.error("Không thể khởi động bot:", error);
-      update({ status: stopRequested ? "stopped" : "error", qr: null, error: error?.message || String(error), lastEvent: "Không thể đăng nhập hoặc khởi động bot." });
+      if (stopRequested) return getBotState();
+      console.error("Không thể kết nối Zalo:", error);
+      update({ status: "error", qr: null, account: null, error: error?.message || String(error), lastEvent: "Không thể đăng nhập Zalo." });
+      throw error;
+    } finally { connectPromise = null; }
+  })();
+  return connectPromise;
+}
+
+export async function startBot() {
+  if (state.status === "running") return getBotState();
+  if (startPromise) return startPromise;
+  if (!api) throw new Error("Bạn cần kết nối và đăng nhập Zalo trước khi chạy bot.");
+  startPromise = (async () => {
+    try {
+      if (!listenerRegistered) {
+        registerListener(api);
+        listenerRegistered = true;
+      } else api.listener.start();
+      await persistSession(api, { displayName: state.account });
+      await refreshGroups();
+      update({ status: "running", qr: null, groupIds: [...targetGroupIds], error: null, lastEvent: "Bot đang chạy và lắng nghe các nhóm Zalo đã chọn." });
+      return getBotState();
+    } catch (error) {
+      console.error("Không thể chạy bot:", error);
+      update({ status: "connected", error: error?.message || String(error), lastEvent: "Không thể chạy bot. Tài khoản Zalo vẫn đang kết nối." });
       throw error;
     } finally { startPromise = null; }
   })();
@@ -338,28 +371,28 @@ export async function startBot() {
 }
 
 export async function stopBot() {
-  stopRequested = true;
   try { api?.listener?.stop(); } catch (error) { console.warn("Lỗi khi dừng listener:", error.message); }
-  try { abortLoginQR?.(); } catch {}
-  api = null;
-  abortLoginQR = null;
-  update({ status: "stopped", qr: null, error: null, lastEvent: "Đã dừng bot. Phiên Zalo đã lưu để lần sau khôi phục." });
+  update({ status: api ? "connected" : "disconnected", qr: null, error: null, lastEvent: api ? "Đã dừng bot. Tài khoản Zalo vẫn đang kết nối." : "Bot đã dừng." });
   return getBotState();
 }
 
 export async function disconnectZalo() {
-  clearInterval(api?.__sessionSaveTimer);
+  stopRequested = true;
+  try { api?.listener?.stop(); } catch (error) { console.warn("Lỗi khi dừng listener:", error.message); }
+  try { abortLoginQR?.(); } catch {}
+  const pendingConnection = connectPromise;
   const pendingStart = startPromise;
-  await stopBot();
+  if (pendingConnection) await pendingConnection.catch(() => {});
   if (pendingStart) await pendingStart.catch(() => {});
   clearInterval(api?.__sessionSaveTimer);
   api = null;
+  listenerRegistered = false;
+  abortLoginQR = null;
   await Promise.all([
     fs.rm(sessionPath, { force: true }),
     fs.rm(`${sessionPath}.tmp`, { force: true }),
   ]);
-  update({ status: "stopped", qr: null, account: null, groups: [], error: null, lastEvent: "Đã ngắt kết nối Zalo. Đang tạo mã QR để đăng nhập tài khoản khác…" });
-  void startBot().catch(error => console.error("Không thể tạo QR đăng nhập Zalo:", error.message));
+  update({ status: "disconnected", qr: null, account: null, groups: [], error: null, lastEvent: "Đã ngắt kết nối Zalo. Bấm Kết nối Zalo để đăng nhập tài khoản khác." });
   return getBotState();
 }
 

@@ -34,6 +34,15 @@ export async function saveUnrecordedMessage(message) {
   );
 }
 
+export async function deleteOrderByMessageId(messageId) {
+  const id = String(messageId || "").trim();
+  if (!id) throw new Error("Thiếu mã dòng đơn cần xóa.");
+  const { orders } = getOrderCollections();
+  const result = await orders.deleteOne({ messageId: id });
+  if (!result.deletedCount) throw new Error("Không tìm thấy dòng đơn này; danh sách có thể đã được cập nhật.");
+  return { deleted: true, messageId: id };
+}
+
 export async function cancelOrdersFromReply(store, { replyGlobalMsgId, replyCliMsgId, senderId, cancelMessageId }) {
   const globalId = replyGlobalMsgId == null ? "" : String(replyGlobalMsgId);
   const clientId = replyCliMsgId == null ? "" : String(replyCliMsgId);

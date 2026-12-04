@@ -5,7 +5,8 @@ import { fileURLToPath } from "node:url";
 import { createHmac, timingSafeEqual } from "node:crypto";
 import "./config.js";
 import { closeDatabase, connectDatabase } from "./database.js";
-import { getBotState, subscribe, startBot, stopBot, disconnectZalo, exportFromWeb, getOrders, refreshGroups, selectGroups } from "./bot.js";
+import { getBotState, subscribe, connectZalo, startBot, stopBot, disconnectZalo, didRestoreSavedSession, exportFromWeb, getOrders, refreshGroups, selectGroups } from "./bot.js";
+import { deleteOrderByMessageId } from "./orders.js";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const port = Number(process.env.PORT || 3000);
@@ -80,6 +81,10 @@ const server = http.createServer(async (request, response) => {
     if (url.pathname === "/api/orders" && request.method === "GET") {
       response.writeHead(200, { "content-type": "application/json" }); response.end(JSON.stringify(await getOrders())); return;
     }
+    if (url.pathname === "/api/orders/delete" && request.method === "POST") {
+      const { messageId } = await readJson(request);
+      response.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" }); response.end(JSON.stringify(await deleteOrderByMessageId(messageId))); return;
+    }
     if (url.pathname === "/api/groups" && request.method === "GET") {
       response.writeHead(200, { "content-type": "application/json" }); response.end(JSON.stringify({ groups: await refreshGroups() })); return;
     }
@@ -89,11 +94,15 @@ const server = http.createServer(async (request, response) => {
       const selected = await selectGroups(JSON.parse(body).groupIds);
       response.writeHead(200, { "content-type": "application/json" }); response.end(JSON.stringify(selected)); return;
     }
-    if (url.pathname === "/api/start" && request.method === "POST") {
-      const startup = startBot();
+    if (url.pathname === "/api/connect" && request.method === "POST") {
+      const connection = connectZalo();
       response.writeHead(202, { "content-type": "application/json", "cache-control": "no-store" });
       response.end(JSON.stringify({ accepted: true, state: getBotState() }));
-      void startup.catch(error => console.error("Lỗi khởi động bot:", error.message)); return;
+      void connection.catch(error => console.error("Lỗi kết nối Zalo:", error.message)); return;
+    }
+    if (url.pathname === "/api/start" && request.method === "POST") {
+      response.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
+      response.end(JSON.stringify(await startBot())); return;
     }
     if (url.pathname === "/api/stop" && request.method === "POST") {
       response.writeHead(200, { "content-type": "application/json" }); response.end(JSON.stringify(await stopBot())); return;
@@ -128,6 +137,6 @@ const server = http.createServer(async (request, response) => {
 await connectDatabase();
 server.listen(port, host, () => console.log(`Trang quản lý bot đang lắng nghe trên ${host}:${port}`));
 if (process.env.BOT_AUTO_START === "true") {
-  void startBot().catch(error => console.error("Lỗi tự khởi động bot:", error.message));
+  void connectZalo().then(result => result.status === "connected" && didRestoreSavedSession() ? startBot() : undefined).catch(error => console.error("Lỗi tự khởi động bot:", error.message));
 }
 for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, async () => { await stopBot(); await closeDatabase(); server.close(() => process.exit(0)); });
