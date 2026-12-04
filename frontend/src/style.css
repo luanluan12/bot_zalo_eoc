@@ -22,3 +22,4 @@
 .btn-disconnect{height:35px;padding:0 12px;border:1px solid #f1c9c3;background:#fff;color:#b64f43;font-size:11px}.btn-disconnect:hover:not(:disabled){background:#fff4f2;border-color:#e8a79e}.bot-controls{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .zalo-account-name{display:inline-flex;align-items:center;max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:5px 9px;border-radius:999px;background:#edf5ff;color:#37699a;font-size:11px;font-weight:700}
 .row-delete{color:#a0a9b5}.row-delete:hover:not(:disabled){background:#fff0ef;color:#c94b45}
+.btn-switch-account{height:35px;padding:0 12px;border:1px solid #d8e1ed;background:#fff;color:#465a73;font-size:11px}.btn-switch-account:hover:not(:disabled){background:#f5f8fc;border-color:#aebfd4;color:#273c57}
